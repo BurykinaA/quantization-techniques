@@ -2435,6 +2435,10 @@ def main():
                         help="Physical LoRA batch on GPU (default: calibration loader batch)")
     parser.add_argument("--lora_gradient_accumulation_steps", type=int, default=1,
                         help="LoRA gradient accumulation steps")
+    parser.add_argument("--lora_gradient_checkpointing", action="store_true",
+                        help="Recompute each decoder block during the LoRA backward pass "
+                             "instead of keeping the graph of the whole model. Same "
+                             "gradients, much less GPU memory, one more forward pass")
     parser.add_argument("--lora_dtype", type=str, default="float32",
                         choices=["float32", "bfloat16", "float16"],
                         help="dtype of the residual LoRA weights, arithmetic and "
@@ -2696,6 +2700,8 @@ def main():
             )
     if (args.save_lora_weights or args.lora_reload_path) and args.lora_rank <= 0:
         parser.error("--save_lora_weights and --lora_reload_path require --lora_rank > 0")
+    if args.lora_gradient_checkpointing and args.lora_rank <= 0:
+        parser.error("--lora_gradient_checkpointing requires --lora_rank > 0")
     if args.fq_bypass_adc_floor and args.preprocess_method != "flat_quant":
         parser.error("--fq_bypass_adc_floor requires --preprocess_method flat_quant")
     if args.lora_dtype != "float32" and args.lora_mode != "residual":
@@ -4009,6 +4015,7 @@ def main():
                 microbatch_size=args.lora_microbatch_size,
                 gradient_accumulation_steps=args.lora_gradient_accumulation_steps,
                 teacher_device=device if args.lora_teacher_device == "cuda" else "cpu",
+                gradient_checkpointing=args.lora_gradient_checkpointing,
             )
         if args.save_lora_weights:
             os.makedirs(args.output_dir, exist_ok=True)
@@ -4597,6 +4604,7 @@ def main():
                 "no_pre_lora_lm_eval":    args.no_pre_lora_lm_eval,
                 "lora_teacher_device":    args.lora_teacher_device,
                 "lora_data_seed":         args.lora_data_seed,
+                "lora_gradient_checkpointing": args.lora_gradient_checkpointing,
             },
             "results": _record_results,
         }

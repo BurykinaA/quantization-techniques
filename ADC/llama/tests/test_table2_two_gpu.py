@@ -1,5 +1,6 @@
 """Tests for the two-GPU Table 2 run: FlatQuant microbatches, Stage A parts
-and their merge, the runner flags and the summary of run_table2_two_gpu.sh."""
+and their merge, Stage 3 gradient checkpointing, the runner flags and the
+summary of run_table2_two_gpu.sh."""
 
 import sys
 from contextlib import nullcontext
@@ -10,6 +11,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ADC.llama import summarize_table2_two_gpu as two_gpu
+from ADC.llama.core.adc_layers import TiledLinearADC
+from ADC.llama.core.adc_lora import apply_adc_lora, calibrate_adc_lora
 from ADC.llama.core.flat_quant import (
     STAGE_A_PART_STAGE,
     _backward_in_microbatches,
@@ -264,6 +267,106 @@ def test_stage_a_parts_merge_into_the_sequential_stage_a(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Stage 3 gradient checkpointing
+
+
+def _tiled_copy(linear: nn.Linear) -> TiledLinearADC:
+    tiled = TiledLinearADC(
+        in_features=linear.in_features,
+        out_features=linear.out_features,
+        bias=False,
+        bx=4,
+        bw=4,
+        ba=8,
+        k=1,
+        signed_activations=True,
+        mvm_limit=8,
+    )
+    tiled.load_weights(linear)
+    for tile in tiled.tiles:
+        scales = tile.weight.detach().abs().amax(dim=1).clamp(min=1e-8) / 7.0
+        tile.weight_quantizer.scale.data = scales.clone()
+        tile.weight_quantizer._scale_initialized = True
+    return tiled
+
+
+def _tiny_llama_with_adapters(seed: int = 5):
+    """A two-layer Llama whose down projections run through the converter
+    and carry residual adapters; the same model for a seed."""
+    transformers = pytest.importorskip("transformers")
+    torch.manual_seed(seed)
+    config = transformers.LlamaConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=64,
+        attention_dropout=0.0,
+    )
+    model = transformers.LlamaForCausalLM(config).eval()
+    for layer in model.model.layers:
+        layer.mlp.down_proj = _tiled_copy(layer.mlp.down_proj)
+    apply_adc_lora(model, target_modules=["down_proj"], rank=2, lora_alpha=4.0)
+    return model
+
+
+def _train_adapters(gradient_checkpointing: bool):
+    model = _tiny_llama_with_adapters()
+    generator = torch.Generator().manual_seed(9)
+    batches = [
+        {"input_ids": torch.randint(0, 64, (2, 10), generator=generator),
+         "attention_mask": torch.ones(2, 10, dtype=torch.long)}
+        for _ in range(3)
+    ]
+    calibrate_adc_lora(
+        model,
+        batches,
+        device=torch.device("cpu"),
+        nsamples=6,
+        cali_bsz=2,
+        epochs=2,
+        lora_lr=1e-2,
+        lora_loss="ce",
+        microbatch_size=1,
+        gradient_accumulation_steps=2,
+        gradient_checkpointing=gradient_checkpointing,
+    )
+    adapters = {
+        name: parameter.detach().clone()
+        for name, parameter in model.named_parameters()
+        if "lora_" in name
+    }
+    return adapters, model
+
+
+def test_stage3_gradient_checkpointing_trains_the_same_adapters() -> None:
+    plain, _ = _train_adapters(gradient_checkpointing=False)
+    checkpointed, model = _train_adapters(gradient_checkpointing=True)
+
+    assert plain.keys() == checkpointed.keys() and len(plain) == 4
+    for name in plain:
+        torch.testing.assert_close(checkpointed[name], plain[name], rtol=1e-4, atol=1e-6, msg=name)
+    # The first block reads embeddings that require no gradient; its adapters
+    # must be trained all the same.
+    first_block = [name for name in plain if ".layers.0." in name and "lora_B" in name]
+    assert first_block
+    for name in first_block:
+        assert plain[name].abs().sum() > 0
+        assert checkpointed[name].abs().sum() > 0
+    assert not model.is_gradient_checkpointing
+    assert not model.training
+
+
+def test_stage3_gradient_checkpointing_needs_a_transformers_model() -> None:
+    with pytest.raises(ValueError, match="needs a transformers model"):
+        calibrate_adc_lora(
+            nn.Linear(4, 4), [], device=torch.device("cpu"), gradient_checkpointing=True,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Merge and checkpoint validation
 
 
@@ -385,6 +488,7 @@ def test_progress_checkpoint_belongs_to_one_layer_subset(tmp_path) -> None:
             "must be between 1 and --fq_cali_bsz",
         ),
         (["--fq_microbatch_size", "2"], "requires --preprocess_method flat_quant"),
+        (["--lora_gradient_checkpointing"], "requires --lora_rank > 0"),
     ],
 )
 def test_runner_rejects_invalid_part_and_microbatch_flags(

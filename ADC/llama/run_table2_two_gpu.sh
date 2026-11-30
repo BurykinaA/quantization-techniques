@@ -29,8 +29,10 @@
 #
 # With one GPU (GPUS="0") the same steps run one after another.
 #
-# PROBE=1 trains one layer for one epoch and reports seconds per optimizer
-# step and peak GPU memory; run it before the first full run of a new model.
+# PROBE=1 measures a model before its first full run: FlatQuant on one layer
+# for one epoch (seconds per optimizer step, peak GPU memory, projected Stage
+# A and B time) and four Stage 3 optimizer steps (the same for the residual).
+# PROBE=flatquant or PROBE=stage3 runs one of the two.
 #
 # See ADC/llama/TABLE2_TWO_GPU.md.
 set -euo pipefail
@@ -58,6 +60,10 @@ LORA_DTYPE="${LORA_DTYPE:-float32}"
 LM_EVAL="${LM_EVAL:-1}"
 LM_EVAL_BATCH_SIZE="${LM_EVAL_BATCH_SIZE:-16}"
 LORA_TEACHER_DEVICE="${LORA_TEACHER_DEVICE:-cuda}"
+# 1: Stage 3 recomputes each decoder block during the backward pass instead
+# of keeping the graph of the whole model: same gradients, far less memory,
+# one more forward pass. For models whose Stage 3 does not fit otherwise.
+LORA_GRADIENT_CHECKPOINTING="${LORA_GRADIENT_CHECKPOINTING:-0}"
 # 1: also evaluate the BF16 model (the table's reference row).
 BF16_EVAL="${BF16_EVAL:-1}"
 PRE_LORA_PPL_THRESHOLD="${PRE_LORA_PPL_THRESHOLD-500}"
@@ -102,9 +108,11 @@ model_spec() {
 # ---------------------------------------------------------------------------
 # Validation
 
-for flag in SMOKE DRY_RUN PROBE SKIP_COMPLETED ADC_MIDPOINT DATA_SEED LM_EVAL BF16_EVAL SAVE_MODEL; do
+for flag in SMOKE DRY_RUN SKIP_COMPLETED ADC_MIDPOINT DATA_SEED LM_EVAL BF16_EVAL SAVE_MODEL LORA_GRADIENT_CHECKPOINTING; do
   [[ "${!flag}" =~ ^[01]$ ]] || die "${flag} must be 0 or 1, got '${!flag}'"
 done
+[[ "${PROBE}" =~ ^(0|1|flatquant|stage3)$ ]] \
+  || die "PROBE must be 0, 1, flatquant or stage3, got '${PROBE}'"
 spec="$(model_spec "${MODEL}")" || die "unknown MODEL '${MODEL}' (llama32_3b, llama32_1b, smollm2_17b, tinyllama_11b)"
 read -r MODEL_ID MODEL_LABEL spec_layers HIDDEN_SIZE spec_fq_micro spec_lora_micro spec_lora_accum <<< "${spec}"
 NUM_LAYERS="${NUM_LAYERS:-${spec_layers}}"
@@ -239,7 +247,7 @@ if [[ "${SMOKE}" == "1" ]]; then
   lora_accum=1
   smoke_args=(--max_eval_windows 8)
 fi
-if [[ "${PROBE}" == "1" ]]; then
+if [[ "${PROBE}" != "0" ]]; then
   fq_epochs="${PROBE_EPOCHS:-1}"
 fi
 
@@ -301,6 +309,9 @@ STAGE3_ARGS=(
   --save_lora_weights
   --lora_teacher_device "${LORA_TEACHER_DEVICE}"
 )
+if [[ "${LORA_GRADIENT_CHECKPOINTING}" == "1" ]]; then
+  STAGE3_ARGS+=(--lora_gradient_checkpointing)
+fi
 
 SEED_ARGS=(--seed "${SEED}")
 if [[ "${DATA_SEED}" == "1" ]]; then
@@ -312,7 +323,7 @@ if [[ "${ADC_MIDPOINT}" == "1" ]]; then
 fi
 # The protocol check and the quality guard of the full runs.
 PROTOCOL_ARGS=()
-if [[ "${SMOKE}" != "1" && "${PROBE}" != "1" ]]; then
+if [[ "${SMOKE}" != "1" && "${PROBE}" == "0" ]]; then
   if [[ -n "${PRE_LORA_PPL_THRESHOLD}" ]]; then
     PROTOCOL_ARGS+=(--pre_lora_ppl_threshold "${PRE_LORA_PPL_THRESHOLD}")
   fi
@@ -390,6 +401,8 @@ run_step() {
     log "DONE  ${label} (${minutes} min)"
   else
     log "FAIL  ${label} (exit ${status} after ${minutes} min); see ${log_path}"
+    # The end of the step's log, so the console shows why it failed.
+    tail -n 15 "${log_path}" 2>/dev/null | cut -c1-400 | sed 's/^/    | /' || true
   fi
   return "${status}"
 }
@@ -420,7 +433,7 @@ with_attempts() {
 # Rebuild summary.md and table_rows.tex from whatever has finished. Lanes
 # serialize on a lock so two of them never write the files at once.
 refresh_summary() {
-  if [[ "${DRY_RUN}" == "1" || "${PROBE}" == "1" ]]; then
+  if [[ "${DRY_RUN}" == "1" || "${PROBE}" != "0" ]]; then
     return 0
   fi
   local -a cmd=(
@@ -807,21 +820,43 @@ probe_stage3() {
   if [[ "${DRY_RUN}" == "1" ]]; then
     return 0
   fi
+  local settings="LoRA microbatch ${lora_micro} x ${lora_accum}, teacher on ${LORA_TEACHER_DEVICE}, gradient checkpointing ${LORA_GRADIENT_CHECKPOINTING}"
+  # The runner's own measurement, printed after the last optimizer step.
+  local measured
+  measured="$(grep -E '\[ADC-LoRA\] [0-9]+ optimizer steps in' "${log_path}" | tail -n 1 || true)"
+  if [[ -n "${measured}" ]]; then
+    echo "PROBE Stage 3 (${settings}): ${measured#*\[ADC-LoRA\] }"
+    "${PYTHON_BIN}" - "${measured}" "${lora_nsamples}" "${fq_cali_bsz}" "${lora_epochs}" <<'PY'
+import re
+import sys
+
+line, nsamples, batch, epochs = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+match = re.search(r"\(([\d.]+) s/step\)", line)
+if match:
+    steps = (nsamples // batch) * epochs
+    print(f"PROBE projected Stage 3: {float(match.group(1)) * steps / 3600.0:.1f} h "
+          f"({steps} optimizer steps)")
+PY
+  fi
   if [[ -s "${memory_path}" ]]; then
     local peak
     peak="$(sort -t, -k1,1n "${memory_path}" | tail -n 1)"
-    log "PROBE Stage 3 (LoRA microbatch ${lora_micro} x ${lora_accum}, teacher on ${LORA_TEACHER_DEVICE}): peak GPU memory ${peak%%,*} MiB of${peak##*,} MiB"
+    echo "PROBE Stage 3 nvidia-smi (sampled every 5 s, may miss the peak): ${peak%%,*} MiB of${peak##*,} MiB"
   fi
   if (( status != 0 )); then
-    log "PROBE Stage 3 FAILED; if the log ends with an out-of-memory error, try LORA_TEACHER_DEVICE=cpu"
+    echo "PROBE Stage 3 FAILED; the end of its log is printed above. For an out-of-memory error rerun with LORA_GRADIENT_CHECKPOINTING=1"
   fi
   return "${status}"
 }
 
 probe() {
   local failed=0
-  probe_flatquant || failed=1
-  probe_stage3 || failed=1
+  if [[ "${PROBE}" == "1" || "${PROBE}" == "flatquant" ]]; then
+    probe_flatquant || failed=1
+  fi
+  if [[ "${PROBE}" == "1" || "${PROBE}" == "stage3" ]]; then
+    probe_stage3 || failed=1
+  fi
   return "${failed}"
 }
 
@@ -847,7 +882,7 @@ if (( TWO_GPUS )); then
 else
   log "One GPU (${GPU_A}): every step runs in sequence"
 fi
-log "FlatQuant batch ${fq_cali_bsz} in microbatches of ${fq_micro:-${fq_cali_bsz}}; LoRA microbatch ${lora_micro} x ${lora_accum}; teacher on ${LORA_TEACHER_DEVICE}"
+log "FlatQuant batch ${fq_cali_bsz} in microbatches of ${fq_micro:-${fq_cali_bsz}}; LoRA microbatch ${lora_micro} x ${lora_accum}; teacher on ${LORA_TEACHER_DEVICE}; LoRA gradient checkpointing ${LORA_GRADIENT_CHECKPOINTING}"
 log "TORCH_DTYPE=${TORCH_DTYPE} LORA_DTYPE=${LORA_DTYPE} LM_EVAL=${LM_EVAL} (batch size ${LM_EVAL_BATCH_SIZE}) BF16_EVAL=${BF16_EVAL} MAX_ATTEMPTS=${MAX_ATTEMPTS} PRE_LORA_PPL_THRESHOLD=${PRE_LORA_PPL_THRESHOLD:-off}"
 log "Outputs: ${OUTPUT_ROOT}"
 
@@ -860,7 +895,7 @@ export OMP_NUM_THREADS="${THREADS_PER_LANE}"
 export MKL_NUM_THREADS="${THREADS_PER_LANE}"
 log "CPU threads per lane: ${THREADS_PER_LANE}"
 
-if [[ "${PROBE}" == "1" ]]; then
+if [[ "${PROBE}" != "0" ]]; then
   probe
   exit $?
 fi

@@ -16,6 +16,7 @@ Two variants:
 """
 import math
 import re
+import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -282,6 +283,7 @@ def calibrate_adc_lora(
     gradient_accumulation_steps: int = 1,
     teacher_device: "str | torch.device" = "cpu",
     teacher_model: nn.Module | None = None,
+    gradient_checkpointing: bool = False,
 ) -> nn.Module:
     """
     Fine-tune LoRA adapters.
@@ -292,7 +294,17 @@ def calibrate_adc_lora(
     teacher_device     — where the teacher runs. On the CPU a 1B teacher costs tens of
                          seconds per microbatch; on the GPU it needs its fp16 weights
                          plus the logits of one microbatch.
+    gradient_checkpointing — recompute each decoder block during the backward pass
+                         instead of keeping the graph of the whole model
+                         (transformers' gradient checkpointing, non-reentrant). The
+                         gradients are the same; peak memory drops from the graph of
+                         every block to that of one, for one more forward pass.
     """
+    if gradient_checkpointing and not hasattr(model, "gradient_checkpointing_enable"):
+        raise ValueError(
+            "gradient_checkpointing needs a transformers model "
+            "(gradient_checkpointing_enable)"
+        )
     # Freeze everything except LoRA adapters
     for n, p in model.named_parameters():
         is_lora = ("lora_A.weight" in n or "lora_B.weight" in n   # nn.Linear variant
@@ -371,6 +383,18 @@ def calibrate_adc_lora(
         model.config.use_cache = False
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+    if gradient_checkpointing:
+        # Non-reentrant, so the adapters of the first block get their
+        # gradients although the embeddings they read do not require any.
+        model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
+        print("[ADC-LoRA] Gradient checkpointing: one decoder block's graph at a time")
+    on_cuda = torch.cuda.is_available() and torch.device(device).type == "cuda"
+    if on_cuda:
+        torch.cuda.reset_peak_memory_stats(device)
+    train_started = time.perf_counter()
+    optimizer_steps = 0
     model.train()
     for epoch in range(epochs):
         total_loss = 0.0
@@ -431,6 +455,7 @@ def calibrate_adc_lora(
                 if microbatch_count % gradient_accumulation_steps == 0:
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
+                    optimizer_steps += 1
 
                 del input_ids, attention_mask, labels, outputs, ce_loss, loss
                 if teacher_logits is not None:
@@ -440,9 +465,23 @@ def calibrate_adc_lora(
         if microbatch_count % gradient_accumulation_steps != 0:
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            optimizer_steps += 1
 
         print(f"[ADC-LoRA] Epoch {epoch + 1}/{epochs}  "
               f"avg loss={total_loss / max(microbatch_count, 1):.4f}")
+
+    train_seconds = time.perf_counter() - train_started
+    memory_note = ""
+    if on_cuda:
+        memory_note = (
+            f", peak GPU memory "
+            f"{torch.cuda.max_memory_allocated(device) / 2 ** 30:.1f} GiB allocated / "
+            f"{torch.cuda.max_memory_reserved(device) / 2 ** 30:.1f} GiB reserved"
+        )
+    print(f"[ADC-LoRA] {optimizer_steps} optimizer steps in {train_seconds / 60.0:.1f} min "
+          f"({train_seconds / max(optimizer_steps, 1):.2f} s/step){memory_note}")
+    if gradient_checkpointing:
+        model.gradient_checkpointing_disable()
 
     if teacher is not None:
         del teacher
