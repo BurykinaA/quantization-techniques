@@ -1,0 +1,26 @@
+% Table 2, midpoint reading, bfloat16. ADC-Quant rows: mean ± sample std over seeds 42-44.
+% FlatQuant, no ADC: converter-free FlatQuant recomputed with the Table 2 protocol
+% (matched_control_results/checkpoints/<key>/flat_quant_transforms.pt, ADC bypassed).
+% Preamble: \newcommand{\pmcell}[2]{#1\,{\scriptsize$\pm$#2}}
+\midrule
+\multicolumn{12}{@{}l}{\emph{Llama-3.2-1B}}\\
+BF16 reference             & 8.68  & 13.13 & 64.19 & 32.15 & 63.06 & 61.83 & 36.77 & 74.70 & 37.40 & 63.91 & 54.25 \\
+FlatQuant, no ADC          & 15.64 & 27.00 & 53.38 & 23.71 & 54.14 & 52.27 & 30.89 & 68.34 & 30.80 & 62.63 & 47.02 \\
+\addlinespace[3pt]
+ADC-Quant, Stages 1--2     & \pmcell{15.27}{0.64} & \pmcell{24.50}{0.46} & \pmcell{52.52}{0.49} & \pmcell{24.54}{0.67} & \pmcell{55.14}{0.81} & \pmcell{53.21}{1.27} & \pmcell{30.38}{0.64} & \pmcell{68.68}{0.70} & \pmcell{34.00}{1.11} & \pmcell{61.22}{0.08} & \pmcell{47.46}{0.23} \\
+ADC-Quant, Stages 1--3     & \textbf{\pmcell{13.49}{0.33}} & \textbf{\pmcell{21.87}{0.33}} & \pmcell{53.92}{0.11} & \pmcell{24.63}{0.84} & \pmcell{55.38}{0.39} & \pmcell{55.37}{0.82} & \pmcell{31.48}{1.17} & \pmcell{69.39}{0.21} & \pmcell{35.67}{0.76} & \pmcell{61.65}{1.08} & \textbf{\pmcell{48.44}{0.33}} \\
+\midrule
+\multicolumn{12}{@{}l}{\emph{SmolLM2-1.7B}}\\
+BF16 reference             & 7.23  & 11.82 & 71.44 & 49.99 & 65.75 & 73.36 & 47.27 & 77.42 & 43.80 & 72.39 & 62.68 \\
+FlatQuant, no ADC          & 11.39 & 17.74 & 60.46 & 28.62 & 59.75 & 62.21 & 36.01 & 72.91 & 35.00 & 64.56 & 52.44 \\
+\addlinespace[3pt]
+ADC-Quant, Stages 1--2     & \pmcell{11.17}{0.31} & \pmcell{17.34}{0.27} & \pmcell{61.33}{0.82} & \pmcell{30.42}{0.96} & \pmcell{58.22}{0.53} & \pmcell{64.44}{1.60} & \pmcell{38.48}{1.01} & \pmcell{71.82}{0.28} & \pmcell{38.60}{0.60} & \pmcell{64.40}{1.10} & \pmcell{53.46}{0.35} \\
+ADC-Quant, Stages 1--3     & \textbf{\pmcell{10.03}{0.15}} & \textbf{\pmcell{16.14}{0.22}} & \pmcell{63.47}{0.63} & \pmcell{32.21}{0.34} & \pmcell{59.30}{1.26} & \pmcell{66.55}{0.71} & \pmcell{40.22}{0.13} & \pmcell{73.78}{0.71} & \pmcell{40.87}{1.33} & \pmcell{66.24}{1.29} & \textbf{\pmcell{55.33}{0.36}} \\
+\midrule
+\multicolumn{12}{@{}l}{\emph{TinyLlama-1.1B}}\\
+BF16 reference             & 7.01  & 10.72 & 55.57 & 26.16 & 49.17 & 42.59 & 30.12 & 70.46 & 23.80 & 54.77 & 44.08 \\
+FlatQuant, no ADC          & 8.75  & 14.38 & 53.18 & 24.95 & 50.28 & 43.35 & 27.30 & 68.28 & 26.40 & 57.43 & 43.90 \\
+\addlinespace[3pt]
+ADC-Quant, Stages 1--2     & \textbf{\pmcell{8.83}{0.05}} & \textbf{\pmcell{14.35}{0.06}} & \pmcell{49.07}{0.27} & \pmcell{25.99}{0.13} & \pmcell{49.64}{1.30} & \pmcell{40.38}{0.78} & \pmcell{28.30}{0.49} & \pmcell{66.49}{0.77} & \pmcell{25.40}{1.31} & \pmcell{54.74}{1.93} & \textbf{\pmcell{42.50}{0.41}} \\
+ADC-Quant, Stages 1--3     & \pmcell{8.95}{0.08} & \pmcell{14.60}{0.20} & \pmcell{48.20}{0.46} & \pmcell{26.65}{0.46} & \pmcell{50.09}{1.14} & \pmcell{38.97}{0.34} & \pmcell{26.19}{1.11} & \pmcell{65.74}{0.97} & \pmcell{25.60}{0.72} & \pmcell{54.51}{3.32} & \pmcell{41.99}{0.21} \\
+\bottomrule

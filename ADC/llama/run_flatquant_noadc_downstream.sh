@@ -54,6 +54,9 @@ headline() {
   line="$("${PYTHON_BIN}" - "${json}" "${run_name}" <<'PY'
 import json, sys
 rec = json.load(open(sys.argv[1]))
+if isinstance(rec, list):  # the runner keeps one record per run, metrics under "results"
+    rec = rec[-1]
+rec = rec.get("results", rec)
 tasks = rec.get("downstream_int4_ptq") or {}
 accs = [v["accuracy_pct"] for k, v in tasks.items()
         if isinstance(v, dict) and "accuracy_pct" in v and k != "mean"]

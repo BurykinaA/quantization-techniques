@@ -143,6 +143,13 @@ minutes: roughly 10–16 hours per run. With the default lanes the first seed
 of every model is done after about a day and all three seeds after about
 2.5 days; GPU 0 (SmolLM2 only) finishes before GPU 1.
 
+## Larger models
+
+`run_table2_two_gpu.sh` runs the same protocol for one (model, seed) on both
+GPUs, with Stage A split by layers and FlatQuant microbatches, for models
+that do not fit a lane of this script (Llama-3.2-3B). See
+`TABLE2_TWO_GPU.md`.
+
 ## Code change
 
 `--adc_midpoint` now also reaches the FlatQuant calibration loss: the

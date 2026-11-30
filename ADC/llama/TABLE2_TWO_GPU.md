@@ -1,0 +1,196 @@
+# Table 2 for a larger model on two GPUs
+
+`run_table2_two_gpu.sh` runs the Table 2 protocol of `run_table2_seeds.sh`
+for one (model, seed) on both GPUs. Default: Llama-3.2-3B, seed 42, midpoint
+ADC reading, bfloat16. The training is the one of `TABLE2_SEEDS.md`; two
+things are done differently so that a 3B model fits and finishes sooner, and
+neither changes the result.
+
+**Stage A in two parts.** Stage A has no propagated inputs: a layer is
+trained to map its full-precision input to its full-precision output, so the
+layers are independent. GPU A trains layers `[0, STAGE_A_SPLIT)` and GPU B
+the rest (`--fq_stage_a_layers`), each process forwarding the full-precision
+reference through the layers it does not train.
+`merge_flatquant_stage_a.py` then takes every layer from the part that
+trained it and writes the same `flat_quant_transforms_stage_a.pt` a
+single-process Stage A saves. Stage B cannot be split this way: with
+propagation a layer's input is the output of the quantized layers before it.
+
+**FlatQuant microbatches.** The protocol's batch is 16 sequences. Stage B
+forwards every batch twice (clean and propagated input), which for a 3B
+model does not fit an 80 GB GPU in one pass. With `--fq_microbatch_size` the
+batch is forwarded and backpropagated in chunks, one (chunk, input) graph at
+a time, and the optimizer takes one step per batch on the accumulated
+gradient. The calibration loss is normalized by its own value, so the chunks
+accumulate the unnormalized gradient and it is divided by the batch loss at
+the end; this is the gradient of the single-pass path up to rounding
+(`_backward_in_microbatches`, tested against it). Steps, learning-rate
+schedule and data order are those of batch 16.
+
+The other differences from the 1B runs: the Stage 3 microbatch is 1 × 4
+instead of 2 × 2 (same effective batch 4), and the Stages 1–2 downstream
+tasks are evaluated by a second process on the saved transforms while the
+first one trains Stage 3.
+
+## Phases
+
+1. Stage A part 0 on GPU A and part 1 on GPU B, in parallel.
+2. Merge into `flat_quant_transforms_stage_a.pt`.
+3. GPU A: Stage B, ADC scale calibration, converter-on perplexity before
+   Stage 3 (with the quality guard), Stage 3, perplexity and the eight tasks
+   of the Stages 1–3 model.
+   GPU B meanwhile: the BF16 reference (perplexity and the eight tasks),
+   then, as soon as the final transforms are saved, perplexity and the eight
+   tasks of the Stages 1–2 backbone on those transforms (no residual).
+4. `summary.md`, `table_rows.tex`, `results.log`, `status.txt`.
+
+With `GPUS="0"` the same steps run one after another on one GPU.
+
+## Commands
+
+From the repository root, in the server environment:
+
+```bash
+python3 -m pytest ADC/llama/tests/test_table2_two_gpu.py ADC/llama/tests/test_table2_seeds.py \
+  ADC/llama/tests/test_adc_midpoint.py ADC/llama/tests/test_multi_arch_flat_quant.py -q
+bash -n ADC/llama/run_table2_two_gpu.sh
+DRY_RUN=1 bash ADC/llama/run_table2_two_gpu.sh     # print every command
+```
+
+Before the first full run of a model, measure it (about 20 minutes, GPU A
+only):
+
+```bash
+PROBE=1 bash ADC/llama/run_table2_two_gpu.sh
+```
+
+`PROBE=1` trains FlatQuant on one layer for one epoch with the configured
+microbatch and prints the seconds per optimizer step, the peak GPU memory
+and the projected Stage A and Stage B time. It then runs four Stage 3
+optimizer steps on the uncalibrated converter-on model and prints the peak
+GPU memory read from `nvidia-smi`. Stage 3 backpropagates through the whole
+model and is the tightest step for memory. If it does not fit, rerun the
+probe with `LORA_TEACHER_DEVICE=cpu` (frees the teacher's memory, slower).
+`PROBE=1 FQ_MICROBATCH_SIZE=16` measures the batch in one pass.
+
+Then the smoke run (every phase on tiny data, both GPUs) and the full run,
+detached, with the console in a file:
+
+```bash
+tmux new -d -s table2_3b 'cd ~/project && source .venv/bin/activate && \
+  SMOKE=1 bash ADC/llama/run_table2_two_gpu.sh > ADC/llama/table2_two_gpu_smoke.out 2>&1 && \
+  bash ADC/llama/run_table2_two_gpu.sh > ADC/llama/table2_two_gpu.out 2>&1'
+```
+
+The full run starts only if the smoke run passes. A smoke run always starts
+from scratch (it deletes its own `smoke/` directory first).
+
+Knobs: `MODEL` (`llama32_3b`; also `llama32_1b`, `smollm2_17b`,
+`tinyllama_11b`), `SEED` (42), `GPUS` (`"0 1"`: GPU A and GPU B),
+`STAGE_A_SPLIT` (half of the layers), `FQ_MICROBATCH_SIZE` (8 for
+Llama-3.2-3B, the full batch for the 1B models; empty = full batch),
+`LORA_MICROBATCH_SIZE` × `LORA_GRADIENT_ACCUMULATION_STEPS` (1 × 4 for
+Llama-3.2-3B, 2 × 2 otherwise; the product must be 4), `ADC_MIDPOINT` (1),
+`DATA_SEED` (1), `TORCH_DTYPE` (bfloat16), `LORA_DTYPE` (float32), `LM_EVAL`
+(1), `LM_EVAL_BATCH_SIZE` (16), `LORA_TEACHER_DEVICE` (cuda), `BF16_EVAL`
+(1), `PRE_LORA_PPL_THRESHOLD` (500, empty disables the guard),
+`MAX_ATTEMPTS` (2), `SAVE_MODEL` (0), `PROBE_LAYER` (0), `NUM_LAYERS`,
+`PYTHON_BIN`, `TABLE2_ROOT`.
+
+### Unattended operation
+
+- Every step is retried `MAX_ATTEMPTS` times; a retry resumes from the
+  checkpoints the failed attempt left behind.
+- Rerunning the same command resumes: a Stage A part from its per-layer
+  progress checkpoint, Stage B from its per-layer progress checkpoint,
+  Stage 3 from the saved final transforms (the pre-Stage 3 perplexity is
+  measured again), the evaluation from the saved adapters. Finished steps
+  are skipped. To retrain from scratch, delete `checkpoints/<run>/`.
+- If the main run fails after Stage B (for example on the quality guard or
+  in Stage 3), the BF16 reference and the Stages 1–2 evaluation still
+  finish, the summary shows what exists, and the script exits non-zero.
+- A lock on the output directory prevents two copies of the script from
+  running in it.
+
+Progress while it runs:
+
+```bash
+grep -E "START|DONE|FAIL|RESULT|All steps" ADC/llama/table2_two_gpu.out
+grep -E "FlatQuant calibration: Layer|optimizer steps in" \
+  ADC/llama/table2_two_gpu_results/logs/llama32_3b_midpoint_seed42_stage_a_part0.log | tail -n 4
+cat ADC/llama/table2_two_gpu_results/summary.md      # rebuilt after every finished step
+```
+
+Each trained layer logs its optimizer steps, minutes, seconds per step and
+peak GPU memory, and the validation objective per epoch, so the first layer
+(about 20–40 minutes) already shows whether the loss goes down.
+
+## Outputs
+
+Under `ADC/llama/table2_two_gpu_results/` (`_floor`, `_<dtype>` and
+`_lora_<dtype>` suffixes when the defaults change; `smoke/` for `SMOKE=1`),
+with `<run>` = `<key>_midpoint_seed<seed>`:
+
+- `checkpoints/<run>/stage_a_part{0,1}/`: the per-layer progress checkpoint
+  and the finished part (`flat_quant_transforms_stage_a_part.pt`).
+- `checkpoints/<run>/`: `flat_quant_transforms_stage_a.pt` (merged Stage A),
+  `flat_quant_stage_b_progress.pt` while Stage B runs,
+  `flat_quant_transforms.pt` (final Stages 1–2), `lora_weights.pt` (the
+  residual), and the merged model with `SAVE_MODEL=1`.
+- `results/<run>.json`: the main run (`ppl_adc_prelora_*`, `ppl_adc_*`,
+  `downstream_adc_lora`); `results/<run>_stages12.json`: the Stages 1–2
+  evaluation (`ppl_adc_*`, `downstream_adc_ptq`); `results/<key>_bf16.json`:
+  the reference (`ppl_bf16_*`, `downstream_bf16`).
+- `logs/`: one log per step (an older attempt is kept with a timestamp).
+- `summary.md`: the three rows of Table 2 (BF16 reference, ADC-Quant
+  Stages 1–2, ADC-Quant Stages 1–3), the Stage 3 gain, both measurements of
+  the Stages 1–2 perplexity (in the main run before Stage 3 and on the
+  reloaded transforms) and checks: unfinished parts, missing perplexity or
+  downstream results, a difference above 0.5% between the two Stages 1–2
+  measurements, a Stage 3 that raised perplexity.
+- `table_rows.tex`: the same rows in the format of Table 2 (single seed, no
+  `\pmcell`).
+- `results.log`: one line with the perplexities and downstream means.
+- `status.txt`: written when every step has finished.
+
+Rebuild the summary at any time:
+
+```bash
+python3 ADC/llama/summarize_table2_two_gpu.py \
+  --results-dir ADC/llama/table2_two_gpu_results/results \
+  --model llama32_3b --model-label Llama-3.2-3B \
+  --markdown-output ADC/llama/table2_two_gpu_results/summary.md \
+  --latex-output ADC/llama/table2_two_gpu_results/table_rows.tex
+```
+
+## Time and memory
+
+Not measured yet for Llama-3.2-3B; `PROBE=1` replaces these estimates. They
+scale the 1B runs on an A100 (about 15 hours for Llama-3.2-1B) by the size
+of the model (28 layers of 100.7M parameters against 16 of 60.8M, 2.9 times
+the FlatQuant work) and assume an H100 is 1.5–2 times faster.
+
+| Phase | Two GPUs | One GPU |
+| :-- | --: | --: |
+| Stage A | 4.5–6 h | 9–12 h |
+| Stage B | 6–8 h | 6–8 h |
+| ADC calibration, perplexity, Stage 3 | about 2 h | about 2 h |
+| Downstream, two passes | 2.5–3.5 h | 5–7 h |
+| Total | 15–20 h | 22–29 h |
+
+GPU memory, of 80 GB: Stage A at microbatch 8 about 42–44 GB, Stage B about
+50 GB (a full batch of 16 would need about 70 GB in Stage A and over 120 GB
+in Stage B). Stage 3 at LoRA microbatch 1 is estimated at 63–75 GB.
+
+## Code changes
+
+- `calibrate_flat_quant(..., microbatch_size=...)` and the runner's
+  `--fq_microbatch_size`; without the flag the single-pass path is unchanged.
+- `--fq_stage_a_layers` (Stage A for a layer subset, saved as a part, with
+  the Stage A layer checkpoints), `merge_flat_transform_parts` and
+  `merge_flatquant_stage_a.py`. A part records the run settings it was
+  trained with; parts from different settings are not merged. The Stage A
+  progress checkpoint records its layer subset and is not resumed by a run
+  over another subset.
+- Every trained FlatQuant layer logs its optimizer steps, time per step and
+  peak GPU memory.

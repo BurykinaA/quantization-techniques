@@ -38,6 +38,8 @@ import gc
 import logging
 import math
 import os
+import time
+from collections.abc import Callable
 from contextlib import nullcontext
 
 import torch
@@ -1241,6 +1243,69 @@ def _capture_calibration_batch(
     return start + count
 
 
+def _backward_in_microbatches(
+    layer: nn.Module,
+    terms: list[tuple[float, torch.Tensor]],
+    references: torch.Tensor,
+    start: int,
+    batch_size: int,
+    microbatch_size: int,
+    kwargs_for: Callable[[int], dict],
+    loss_func: nn.Module,
+    autocast: Callable,
+    parameters: list[nn.Parameter],
+) -> torch.Tensor | None:
+    """Gradient of ``loss / loss.detach()`` for one batch, in microbatches.
+
+    The batch loss is ``sum_t weight_t * loss_func(reference, layer(inputs_t))``
+    over ``terms`` (weight, inputs), each with mean reduction over the batch
+    ``[start, start + batch_size)``. With equal sequence lengths that mean is
+    the size-weighted mean of the microbatch losses, so every (microbatch,
+    term) is forwarded and backpropagated on its own and only one graph is
+    alive at a time. Each backward is seeded with 1 / (first non-zero
+    contribution) to keep the gradient scale of the single-pass path under
+    autocast, and the accumulated gradient is rescaled to 1 / (batch loss)
+    at the end. The result is the gradient of the normalized batch loss the
+    single-pass path computes, up to floating-point rounding.
+
+    ``parameters`` must have no gradient when this is called. Returns the
+    batch loss (float32, detached), or None when a contribution is not
+    finite or the batch loss is zero; the caller then drops the gradients.
+    """
+    total: torch.Tensor | None = None
+    scale: torch.Tensor | None = None
+    for offset in range(0, batch_size, microbatch_size):
+        size = min(microbatch_size, batch_size - offset)
+        low = start + offset
+        reference = references[low:low + size]
+        kwargs = kwargs_for(size)
+        for weight, inputs in terms:
+            with autocast():
+                output = layer(inputs[low:low + size], **kwargs)
+                hidden = output[0] if isinstance(output, tuple) else output
+                term_loss = loss_func(reference, hidden)
+            contribution = term_loss.float() * (weight * size / batch_size)
+            value = contribution.detach()
+            if not torch.isfinite(value):
+                return None
+            if value == 0:
+                # A zero mean-reduced loss has a zero gradient.
+                del output, hidden, term_loss, contribution
+                continue
+            if scale is None:
+                scale = value.clone()
+            (contribution / scale).backward()
+            total = value.clone() if total is None else total + value
+            del output, hidden, term_loss, contribution
+    if total is None or scale is None or not torch.isfinite(total) or total <= 0:
+        return None
+    factor = scale / total
+    for parameter in parameters:
+        if parameter.grad is not None:
+            parameter.grad.mul_(factor.to(parameter.grad.dtype))
+    return total
+
+
 def calibrate_flat_quant(
     model: nn.Module,
     dataloader,
@@ -1285,6 +1350,7 @@ def calibrate_flat_quant(
     progress_checkpoint_path: str | None = None,
     progress_stage: str = "stage_a",
     resume_after_layer: int = -1,
+    microbatch_size: int | None = None,
 ) -> nn.Module:
     """Train FlatQuant transforms layer-by-layer using MSE loss.
 
@@ -1311,7 +1377,40 @@ def calibrate_flat_quant(
     flat_lr     : base learning rate for transform parameters.
     diag_alpha  : SmoothQuant-style α for diagonal initialisation.
     add_diag, lwc, lac : whether the respective features are enabled.
+    calibration_layer_indices : train only these decoder layers and forward
+                  the FP reference through the others. Without propagated
+                  inputs a layer's training depends on FP activations only,
+                  so disjoint subsets can be trained by separate processes
+                  and combined with ``merge_flat_transform_parts``.
+    microbatch_size : forward and backpropagate each batch of ``cali_bsz``
+                  sequences in chunks of this size and take one optimizer
+                  step on the accumulated gradient. The gradient equals the
+                  single-pass one (see ``_backward_in_microbatches``), so
+                  the steps, the schedule and the result match ``cali_bsz``
+                  while peak memory follows the chunk. None or ``cali_bsz``
+                  keeps the single-pass path.
     """
+    if microbatch_size is not None and not 1 <= microbatch_size <= cali_bsz:
+        raise ValueError(
+            f"FlatQuant microbatch size must be in [1, cali_bsz={cali_bsz}], "
+            f"got {microbatch_size}"
+        )
+    use_microbatches = microbatch_size is not None and microbatch_size < cali_bsz
+    if use_microbatches and (
+        lambda_clip > 0.0 or lambda_dead > 0.0 or lambda_band > 0.0 or lambda_center > 0.0
+    ):
+        raise ValueError(
+            "FlatQuant microbatches do not support the ADC penalty terms "
+            "(lambda_clip, lambda_dead, lambda_band, lambda_center)"
+        )
+    if use_microbatches:
+        logger.info(
+            "FlatQuant calibration: batches of %d in microbatches of %d, one "
+            "optimizer step per batch on the accumulated gradient",
+            cali_bsz,
+            microbatch_size,
+        )
+
     model.eval()
     use_cache = model.config.use_cache
     model.config.use_cache = False
@@ -1428,6 +1527,16 @@ def calibrate_flat_quant(
     attention_mask = layer_kwargs.get("attention_mask")
     if attention_mask is not None:
         batch_kwargs["attention_mask"] = attention_mask.expand(cali_bsz, -1, -1, -1)
+    sized_kwargs = {cali_bsz: batch_kwargs}
+
+    def _kwargs_for(size: int) -> dict:
+        """Layer kwargs for a call on ``size`` sequences (microbatches)."""
+        if size not in sized_kwargs:
+            kwargs = dict(layer_kwargs)
+            if attention_mask is not None:
+                kwargs["attention_mask"] = attention_mask.expand(size, -1, -1, -1)
+            sized_kwargs[size] = kwargs
+        return sized_kwargs[size]
 
     # Free GPU memory from embedding / rotary
     layers[0] = layers[0].module
@@ -1749,6 +1858,13 @@ def calibrate_flat_quant(
         for name, mod in layer.named_modules():
             _hooks.append(mod.register_forward_hook(_make_nan_hook(name)))
 
+        # Time per optimizer step and peak GPU memory of this layer's training.
+        _on_cuda = torch.cuda.is_available() and torch.device(device).type == "cuda"
+        if _on_cuda:
+            torch.cuda.reset_peak_memory_stats(device)
+        _train_started = time.perf_counter()
+        _train_steps = 0
+
         epoch_bar = tqdm(range(epochs), desc=f"  L{i} epochs", unit="ep", leave=False)
         layer_aborted = False
         invalid_batch_limit = min(4, n_batches)
@@ -1767,80 +1883,108 @@ def calibrate_flat_quant(
                 processed_batches = j + 1
                 idx = j * cali_bsz
                 _nan_found.clear()
-                # Forward only under autocast — backward must run in float32
-                # to avoid float16 overflow (1/loss can exceed float16 max).
-                with traincast():
-                    _fp_ref = fp_outs[idx:idx + cali_bsz]
-                    # Per-batch alpha: deterministic or stochastic.
-                    # Bernoulli: each batch randomly uses either fp_inp or quant_inp
-                    #   (single forward, half the batches each). QDrop-style.
-                    # Beta: sample α ~ Beta(β,β) each batch, dual forward.
-                    #   β=1 → uniform[0,1]; β=2 → concentrated near 0.5.
-                    if propagate_quant_inputs and stochastic_prop:
-                        if stochastic_mode == "bernoulli":
-                            _batch_alpha = float(torch.bernoulli(torch.tensor(0.5)).item())
-                        else:  # beta
-                            _batch_alpha = float(
-                                torch.distributions.Beta(beta_param, beta_param).sample().item()
-                            )
-                    else:
-                        _batch_alpha = _layer_alpha
-                    if propagate_quant_inputs and 0.0 < _batch_alpha < 1.0:
-                        # Dual forward: mix FP-input loss and quantized-input loss.
-                        # (1-alpha)*MSE(layer(fp_inp), fp_ref) + alpha*MSE(layer(quant_inp), fp_ref)
-                        _out_fp = layer(fp_inps[idx:idx + cali_bsz], **batch_kwargs)
-                        _fp_hidden = _out_fp[0] if isinstance(_out_fp, tuple) else _out_fp
-                        _out_q = layer(quant_inps[idx:idx + cali_bsz], **batch_kwargs)
-                        quant_out = _out_q[0] if isinstance(_out_q, tuple) else _out_q
-                        loss = ((1.0 - _batch_alpha) * loss_func(_fp_ref, _fp_hidden)
-                                + _batch_alpha * loss_func(_fp_ref, quant_out))
-                    else:
-                        # alpha=0 → fp path; alpha=1 or no prop → quant/fp path
-                        if propagate_quant_inputs and _batch_alpha > 0.0:
-                            _train_inp = quant_inps[idx:idx + cali_bsz]
-                        else:
-                            _train_inp = fp_inps[idx:idx + cali_bsz]
-                        out = layer(_train_inp, **batch_kwargs)
-                        quant_out = out[0] if isinstance(out, tuple) else out
-                        loss = loss_func(_fp_ref, quant_out)
-                    if lambda_clip > 0.0 or lambda_dead > 0.0 or lambda_band > 0.0 or lambda_center > 0.0:
-                        _clip_acc = loss.new_zeros(())
-                        _dead_acc = loss.new_zeros(())
-                        _center_acc = loss.new_zeros(())
-                        _band_acc = loss.new_zeros(())
-                        _n_pen = 0
-                        _n_center = 0
-                        for _, _m in layer.named_modules():
-                            if isinstance(_m, FlatQuantLinear):
-                                if (_m._penalty_enabled
-                                        and _m._last_clip_penalty is not None):
-                                    _clip_acc = _clip_acc + _m._last_clip_penalty.to(loss.device)
-                                    _dead_acc = _dead_acc + _m._last_dead_penalty.to(loss.device)
-                                    _n_pen += 1
-                                if (_m._penalty_lambda_center > 0
-                                        and _m._last_center_penalty is not None):
-                                    _center_acc = _center_acc + _m._last_center_penalty.to(loss.device)
-                                    _n_center += 1
-                                if (_m._band_enabled
-                                        and _m._last_band_penalty is not None):
-                                    _band_acc = _band_acc + _m._last_band_penalty.to(loss.device)
-                        if _n_pen > 0:
-                            loss = loss + lambda_clip * _clip_acc / _n_pen \
-                                       + lambda_dead * _dead_acc / _n_pen
-                            epoch_clip += (_clip_acc / _n_pen).item()
-                            epoch_dead += (_dead_acc / _n_pen).item()
-                            epoch_pen_count += 1
-                        if _n_center > 0:
-                            loss = loss + lambda_center * _center_acc / _n_center
-                            epoch_center += (_center_acc / _n_center).item()
-                        _n_band = sum(
-                            1 for _, _m in layer.named_modules()
-                            if isinstance(_m, FlatQuantLinear) and _m._band_enabled
+                # Per-batch alpha: deterministic or stochastic.
+                # Bernoulli: each batch randomly uses either fp_inp or quant_inp
+                #   (single forward, half the batches each). QDrop-style.
+                # Beta: sample α ~ Beta(β,β) each batch, dual forward.
+                #   β=1 → uniform[0,1]; β=2 → concentrated near 0.5.
+                if propagate_quant_inputs and stochastic_prop:
+                    if stochastic_mode == "bernoulli":
+                        _batch_alpha = float(torch.bernoulli(torch.tensor(0.5)).item())
+                    else:  # beta
+                        _batch_alpha = float(
+                            torch.distributions.Beta(beta_param, beta_param).sample().item()
                         )
-                        if _n_band > 0:
-                            loss = loss + lambda_band * _band_acc / _n_band
-                            epoch_band += (_band_acc / _n_band).item()
-                if torch.isnan(loss) or torch.isinf(loss):
+                else:
+                    _batch_alpha = _layer_alpha
+                if use_microbatches:
+                    # One (microbatch, input) graph at a time; the accumulated
+                    # gradient is that of the normalized batch loss below.
+                    if propagate_quant_inputs and 0.0 < _batch_alpha < 1.0:
+                        _terms = [
+                            (1.0 - _batch_alpha, fp_inps),
+                            (_batch_alpha, quant_inps),
+                        ]
+                    elif propagate_quant_inputs and _batch_alpha > 0.0:
+                        _terms = [(1.0, quant_inps)]
+                    else:
+                        _terms = [(1.0, fp_inps)]
+                    optimizer.zero_grad()
+                    loss = _backward_in_microbatches(
+                        layer,
+                        _terms,
+                        fp_outs,
+                        idx,
+                        cali_bsz,
+                        microbatch_size,
+                        _kwargs_for,
+                        loss_func,
+                        traincast,
+                        [p for g in optimizer.param_groups for p in g["params"]],
+                    )
+                else:
+                    # Forward only under autocast — backward must run in float32
+                    # to avoid float16 overflow (1/loss can exceed float16 max).
+                    with traincast():
+                        _fp_ref = fp_outs[idx:idx + cali_bsz]
+                        if propagate_quant_inputs and 0.0 < _batch_alpha < 1.0:
+                            # Dual forward: mix FP-input loss and quantized-input loss.
+                            # (1-alpha)*MSE(layer(fp_inp), fp_ref) + alpha*MSE(layer(quant_inp), fp_ref)
+                            _out_fp = layer(fp_inps[idx:idx + cali_bsz], **batch_kwargs)
+                            _fp_hidden = _out_fp[0] if isinstance(_out_fp, tuple) else _out_fp
+                            _out_q = layer(quant_inps[idx:idx + cali_bsz], **batch_kwargs)
+                            quant_out = _out_q[0] if isinstance(_out_q, tuple) else _out_q
+                            loss = ((1.0 - _batch_alpha) * loss_func(_fp_ref, _fp_hidden)
+                                    + _batch_alpha * loss_func(_fp_ref, quant_out))
+                        else:
+                            # alpha=0 → fp path; alpha=1 or no prop → quant/fp path
+                            if propagate_quant_inputs and _batch_alpha > 0.0:
+                                _train_inp = quant_inps[idx:idx + cali_bsz]
+                            else:
+                                _train_inp = fp_inps[idx:idx + cali_bsz]
+                            out = layer(_train_inp, **batch_kwargs)
+                            quant_out = out[0] if isinstance(out, tuple) else out
+                            loss = loss_func(_fp_ref, quant_out)
+                        if lambda_clip > 0.0 or lambda_dead > 0.0 or lambda_band > 0.0 or lambda_center > 0.0:
+                            _clip_acc = loss.new_zeros(())
+                            _dead_acc = loss.new_zeros(())
+                            _center_acc = loss.new_zeros(())
+                            _band_acc = loss.new_zeros(())
+                            _n_pen = 0
+                            _n_center = 0
+                            for _, _m in layer.named_modules():
+                                if isinstance(_m, FlatQuantLinear):
+                                    if (_m._penalty_enabled
+                                            and _m._last_clip_penalty is not None):
+                                        _clip_acc = _clip_acc + _m._last_clip_penalty.to(loss.device)
+                                        _dead_acc = _dead_acc + _m._last_dead_penalty.to(loss.device)
+                                        _n_pen += 1
+                                    if (_m._penalty_lambda_center > 0
+                                            and _m._last_center_penalty is not None):
+                                        _center_acc = _center_acc + _m._last_center_penalty.to(loss.device)
+                                        _n_center += 1
+                                    if (_m._band_enabled
+                                            and _m._last_band_penalty is not None):
+                                        _band_acc = _band_acc + _m._last_band_penalty.to(loss.device)
+                            if _n_pen > 0:
+                                loss = loss + lambda_clip * _clip_acc / _n_pen \
+                                           + lambda_dead * _dead_acc / _n_pen
+                                epoch_clip += (_clip_acc / _n_pen).item()
+                                epoch_dead += (_dead_acc / _n_pen).item()
+                                epoch_pen_count += 1
+                            if _n_center > 0:
+                                loss = loss + lambda_center * _center_acc / _n_center
+                                epoch_center += (_center_acc / _n_center).item()
+                            _n_band = sum(
+                                1 for _, _m in layer.named_modules()
+                                if isinstance(_m, FlatQuantLinear) and _m._band_enabled
+                            )
+                            if _n_band > 0:
+                                loss = loss + lambda_band * _band_acc / _n_band
+                                epoch_band += (_band_acc / _n_band).item()
+                if loss is None or torch.isnan(loss) or torch.isinf(loss):
+                    if use_microbatches:
+                        optimizer.zero_grad()
                     nan_count += 1
                     consecutive_invalid_batches += 1
                     batch_bar.set_postfix(loss="NaN", nan=nan_count)
@@ -1857,11 +2001,12 @@ def calibrate_flat_quant(
                         break
                     continue
                 epoch_mse += loss.detach().item()
-                # Cast to float32 before backward so 1/loss doesn't overflow
-                loss_f32 = loss.float()
-                normalized_loss = loss_f32 / loss_f32.clone().detach()
-                optimizer.zero_grad()
-                normalized_loss.backward()
+                if not use_microbatches:
+                    # Cast to float32 before backward so 1/loss doesn't overflow
+                    loss_f32 = loss.float()
+                    normalized_loss = loss_f32 / loss_f32.clone().detach()
+                    optimizer.zero_grad()
+                    normalized_loss.backward()
                 # Guard: skip step if any gradient is NaN/Inf.
                 # clip_grad_norm_ with a NaN grad returns NaN norm,
                 # which then poisons ALL gradients and all parameters.
@@ -1934,6 +2079,7 @@ def calibrate_flat_quant(
                 if lambda_band > 0.0 and _n_band > 0:
                     _pf["band"] = f"{(_band_acc / _n_band).item():.3e}"
                 batch_bar.set_postfix(**_pf)
+            _train_steps += processed_batches
             lr = optimizer.param_groups[0]["lr"]
             ok = processed_batches - nan_count
             _epf = dict(
@@ -1987,6 +2133,22 @@ def calibrate_flat_quant(
             i,
             "initial" if best_epoch < 0 else best_epoch,
             best_validation,
+        )
+        _train_seconds = time.perf_counter() - _train_started
+        _memory_note = ""
+        if _on_cuda:
+            _memory_note = (
+                f", peak GPU memory "
+                f"{torch.cuda.max_memory_allocated(device) / 2 ** 30:.1f} GiB allocated / "
+                f"{torch.cuda.max_memory_reserved(device) / 2 ** 30:.1f} GiB reserved"
+            )
+        logger.info(
+            "  layer %d: %d optimizer steps in %.1f min (%.2f s/step)%s",
+            i,
+            _train_steps,
+            _train_seconds / 60.0,
+            _train_seconds / max(_train_steps, 1),
+            _memory_note,
         )
         # Log diag parameter ranges to catch blow-up early
         for name, param in layer.named_parameters():
@@ -2090,6 +2252,9 @@ def calibrate_flat_quant(
                     "num_layers": num_layers,
                     "amp_dtype": str(dtype),
                     "propagate_quant_inputs": propagate_quant_inputs,
+                    "calibration_layer_indices": (
+                        sorted(selected_layers) if selected_layers is not None else None
+                    ),
                 },
             )
             logger.info(
@@ -2369,6 +2534,99 @@ def load_flat_transforms(model: nn.Module, path: str) -> nn.Module:
 
     logger.info(f"Loaded FlatQuant transforms from {path}")
     return model
+
+
+# Metadata stage of a transforms file that holds Stage A for a subset of the
+# decoder layers (calibrate_flat_quant with calibration_layer_indices).
+STAGE_A_PART_STAGE = "stage_a_part"
+
+
+def merge_flat_transform_parts(part_paths: list[str], output_path: str) -> dict:
+    """Combine Stage A parts trained on disjoint layer subsets into one file.
+
+    Every part is a transforms file with metadata ``stage == "stage_a_part"``
+    and ``layer_indices``, the decoder layers that part trained. The merged
+    file takes each layer from the part that trained it and loads with
+    ``load_flat_transforms``. The parts must agree on the model depth, the
+    calibration dtype and, when present, the ``signature`` of the run, and
+    together cover every layer exactly once. Returns the merged metadata.
+    """
+    if not part_paths:
+        raise ValueError("No FlatQuant Stage A parts to merge")
+    layers: dict[int, dict] = {}
+    owners: dict[int, str] = {}
+    shared = None
+    parts = []
+    for path in part_paths:
+        part = torch.load(path, map_location="cpu")
+        metadata = part.get("_metadata")
+        if not isinstance(metadata, dict) or metadata.get("stage") != STAGE_A_PART_STAGE:
+            raise ValueError(f"Not a FlatQuant Stage A part: {path}")
+        indices = metadata.get("layer_indices")
+        if (
+            not isinstance(indices, list)
+            or not indices
+            or not all(isinstance(index, int) for index in indices)
+        ):
+            raise ValueError(f"FlatQuant Stage A part without layer indices: {path}")
+        common = (
+            metadata.get("num_layers"),
+            metadata.get("amp_dtype"),
+            metadata.get("signature"),
+        )
+        if shared is None:
+            shared = common
+        elif common != shared:
+            raise ValueError(
+                "FlatQuant Stage A parts come from different runs: "
+                f"{path} has (num_layers, amp_dtype, signature)={common}, "
+                f"expected {shared}"
+            )
+        for index in indices:
+            if index in owners:
+                raise ValueError(
+                    f"Decoder layer {index} is in two FlatQuant Stage A parts: "
+                    f"{owners[index]} and {path}"
+                )
+            if index not in part:
+                raise ValueError(f"{path} holds no transforms for decoder layer {index}")
+            owners[index] = path
+            layers[index] = part[index]
+        parts.append({"path": os.path.abspath(path), "layer_indices": sorted(indices)})
+
+    num_layers, amp_dtype, signature = shared
+    if not isinstance(num_layers, int) or num_layers <= 0:
+        raise ValueError(f"FlatQuant Stage A parts have no valid num_layers: {num_layers}")
+    missing = sorted(set(range(num_layers)) - set(owners))
+    unexpected = sorted(set(owners) - set(range(num_layers)))
+    if missing or unexpected:
+        raise ValueError(
+            f"FlatQuant Stage A parts do not cover the {num_layers} decoder layers "
+            f"exactly once: missing {missing}, out of range {unexpected}"
+        )
+
+    metadata = {
+        "stage": "stage_a_merged",
+        "num_layers": num_layers,
+        "amp_dtype": amp_dtype,
+        "signature": signature,
+        "parts": parts,
+    }
+    merged = {"_metadata": metadata}
+    for index in sorted(layers):
+        merged[index] = layers[index]
+    absolute_path = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(absolute_path), exist_ok=True)
+    temporary_path = f"{absolute_path}.tmp.{os.getpid()}"
+    torch.save(merged, temporary_path)
+    os.replace(temporary_path, absolute_path)
+    logger.info(
+        "Merged %d FlatQuant Stage A parts (%d layers) into %s",
+        len(parts),
+        num_layers,
+        output_path,
+    )
+    return metadata
 
 
 def propagate_alpha_adc_to_tiled(model: nn.Module) -> None:

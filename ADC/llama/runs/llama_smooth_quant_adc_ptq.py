@@ -55,6 +55,7 @@ from ADC.llama.core.flat_quant import (
     capture_layer_outputs,
     compare_layer_outputs,
     propagate_alpha_adc_to_tiled,
+    STAGE_A_PART_STAGE,
 )
 
 import wandb
@@ -2165,8 +2166,14 @@ def validate_flat_quant_layer_checkpoint(
     expected_num_layers: int,
     expected_dtype: torch.dtype,
     expected_propagation: bool,
+    expected_layer_indices: list[int] | None = None,
 ) -> int:
-    """Validate a resumable layer checkpoint and return its completed layer."""
+    """Validate a resumable layer checkpoint and return its completed layer.
+
+    ``expected_layer_indices`` is the Stage A layer subset of the run
+    (--fq_stage_a_layers), None for a run over every layer; a checkpoint
+    written for another subset is rejected.
+    """
     if not os.path.isfile(path):
         raise FileNotFoundError(
             f"FlatQuant {expected_stage} layer progress checkpoint not found: {path}"
@@ -2196,6 +2203,17 @@ def validate_flat_quant_layer_checkpoint(
             "FlatQuant layer progress checkpoint dtype mismatch: "
             f"checkpoint={checkpoint_dtype}, requested={expected_dtype}"
         )
+    checkpoint_indices = metadata.get("calibration_layer_indices")
+    if checkpoint_indices is not None:
+        checkpoint_indices = sorted(checkpoint_indices)
+    requested_indices = (
+        sorted(expected_layer_indices) if expected_layer_indices is not None else None
+    )
+    if checkpoint_indices != requested_indices:
+        raise ValueError(
+            "FlatQuant layer progress checkpoint layer subset mismatch: "
+            f"checkpoint={checkpoint_indices}, requested={requested_indices}"
+        )
     completed_layer = metadata.get("last_completed_layer")
     if not isinstance(completed_layer, int):
         raise ValueError(
@@ -2203,6 +2221,36 @@ def validate_flat_quant_layer_checkpoint(
             "last_completed_layer"
         )
     return completed_layer
+
+
+def stage_a_part_signature(args) -> dict:
+    """Settings that two Stage A parts must share to be merged.
+
+    The microbatch size is left out: it changes memory, not the result.
+    """
+    return {
+        "model_name": args.model_name,
+        "seed": args.seed,
+        "torch_dtype": args.torch_dtype,
+        "fq_w_bits": args.fq_w_bits,
+        "fq_a_bits": args.fq_a_bits,
+        "fq_nsamples": args.fq_nsamples,
+        "fq_cali_bsz": args.fq_cali_bsz,
+        "fq_epochs": args.fq_epochs,
+        "fq_lr": args.fq_lr,
+        "fq_diag_attn": args.fq_diag_attn,
+        "fq_diag_mlp": args.fq_diag_mlp,
+        "fq_kronecker_init": args.fq_kronecker_init,
+        "fq_bypass_adc_floor": args.fq_bypass_adc_floor,
+        "adc_midpoint": args.adc_midpoint,
+        "bx": args.bx,
+        "bw": args.bw,
+        "ba": args.ba,
+        "k": args.k,
+        "mvm_limit": args.mvm_limit,
+        "calibration_dataset": args.calibration_dataset,
+        "calibration_max_length": args.calibration_max_length,
+    }
 
 
 # =========================================================================
@@ -2247,6 +2295,12 @@ def main():
                         help="Number of calibration samples for FlatQuant")
     parser.add_argument("--fq_cali_bsz", type=int, default=4,
                         help="Batch size for FlatQuant layer-by-layer calibration")
+    parser.add_argument("--fq_microbatch_size", type=int, default=None,
+                        help="Forward and backpropagate each FlatQuant batch of "
+                             "--fq_cali_bsz sequences in chunks of this size and take "
+                             "one optimizer step on the accumulated gradient. Same "
+                             "steps and result as the full batch with less GPU memory "
+                             "(default: the full batch in one pass)")
     parser.add_argument("--fq_epochs", type=int, default=15,
                         help="Training epochs per layer for FlatQuant")
     parser.add_argument("--fq_lr", type=float, default=5e-3,
@@ -2456,6 +2510,19 @@ def main():
         help="Run full-shape Stage A calibration only for selected decoder "
              "layers, forwarding FP references through all other layers, then exit",
     )
+    parser.add_argument(
+        "--fq_stage_a_layers",
+        nargs="+",
+        type=int,
+        default=None,
+        help="Train Stage A only for these decoder layers (FP references are "
+             "forwarded through the others), save the result as "
+             "<output_dir>/flat_quant_transforms_stage_a_part.pt and exit. "
+             "Without propagated inputs the layers are independent, so "
+             "disjoint parts can run on different GPUs; combine them with "
+             "ADC/llama/merge_flatquant_stage_a.py and continue with "
+             "--fq_start_stage_b_from. Supports the Stage A layer checkpoints",
+    )
 
     # ADC settings
     parser.add_argument("--bx", type=int, default=8, help="Activation bits")
@@ -2657,6 +2724,33 @@ def main():
             parser.error("--fq_test_layers values must be non-negative")
         args.disable_visualizations = True
         args.skip_model_save = True
+    if args.fq_stage_a_layers:
+        if args.preprocess_method != "flat_quant":
+            parser.error("--fq_stage_a_layers requires --preprocess_method flat_quant")
+        if args.fq_test_layers:
+            parser.error("--fq_stage_a_layers and --fq_test_layers are mutually exclusive")
+        if args.fq_reload_path or args.fq_start_stage_b_from:
+            parser.error("--fq_stage_a_layers cannot reload FlatQuant transforms")
+        if args.fq_propagate_quant:
+            parser.error(
+                "--fq_stage_a_layers needs independent layers; it cannot be "
+                "combined with --fq_propagate_quant"
+            )
+        if min(args.fq_stage_a_layers) < 0:
+            parser.error("--fq_stage_a_layers values must be non-negative")
+        if len(set(args.fq_stage_a_layers)) != len(args.fq_stage_a_layers):
+            parser.error("--fq_stage_a_layers values must be unique")
+        args.fq_stage_a_layers = sorted(args.fq_stage_a_layers)
+        args.disable_visualizations = True
+        args.skip_model_save = True
+    if args.fq_microbatch_size is not None:
+        if args.preprocess_method != "flat_quant":
+            parser.error("--fq_microbatch_size requires --preprocess_method flat_quant")
+        if not 1 <= args.fq_microbatch_size <= args.fq_cali_bsz:
+            parser.error(
+                "--fq_microbatch_size must be between 1 and --fq_cali_bsz "
+                f"({args.fq_cali_bsz}), got {args.fq_microbatch_size}"
+            )
     if args.fq_resume_layer_checkpoint and not args.fq_layer_checkpoint_path:
         parser.error(
             "--fq_resume_layer_checkpoint requires --fq_layer_checkpoint_path"
@@ -3250,6 +3344,15 @@ def main():
                 logger.info(f"Loading pre-trained FlatQuant transforms from {args.fq_reload_path}")
                 model = load_flat_transforms(model, args.fq_reload_path)
             else:
+                # A layer subset: a Stage A part (saved) or a targeted test.
+                stage_a_layer_subset = args.fq_stage_a_layers or args.fq_test_layers
+                if stage_a_layer_subset and (
+                    max(stage_a_layer_subset) >= layout_info["num_layers"]
+                ):
+                    raise ValueError(
+                        f"Stage A layer indices {stage_a_layer_subset} are out of "
+                        f"range for a {layout_info['num_layers']}-layer model"
+                    )
                 resume_after_layer = -1
                 if args.fq_resume_layer_checkpoint:
                     checkpoint_path = args.fq_layer_checkpoint_path
@@ -3259,6 +3362,7 @@ def main():
                         expected_num_layers=layout_info["num_layers"],
                         expected_dtype=torch_dtype,
                         expected_propagation=args.fq_propagate_quant,
+                        expected_layer_indices=args.fq_stage_a_layers,
                     )
                     logger.info(
                         "Resuming FlatQuant Stage A after layer %d from %s",
@@ -3276,6 +3380,7 @@ def main():
                             "num_layers": layout_info["num_layers"],
                             "amp_dtype": str(torch_dtype),
                             "propagate_quant_inputs": args.fq_propagate_quant,
+                            "calibration_layer_indices": args.fq_stage_a_layers,
                         },
                     )
                     logger.info(
@@ -3323,18 +3428,45 @@ def main():
                     beta_param=args.fq_beta_param,
                     amp_dtype=torch_dtype,
                     calibration_layer_indices=(
-                        set(args.fq_test_layers)
-                        if args.fq_test_layers
+                        set(stage_a_layer_subset)
+                        if stage_a_layer_subset
                         else None
                     ),
                     progress_checkpoint_path=args.fq_layer_checkpoint_path,
                     resume_after_layer=resume_after_layer,
+                    microbatch_size=args.fq_microbatch_size,
                 )
                 if args.fq_test_layers:
                     logger.info(
                         "Targeted FlatQuant layer test complete for layers %s; "
                         "skipping Stage B, ADC conversion, LoRA, evaluation, and saving",
                         args.fq_test_layers,
+                    )
+                    if use_wandb:
+                        wandb.finish()
+                    return
+                if args.fq_stage_a_layers:
+                    os.makedirs(args.output_dir, exist_ok=True)
+                    stage_a_part_path = os.path.join(
+                        args.output_dir,
+                        "flat_quant_transforms_stage_a_part.pt",
+                    )
+                    save_flat_transforms(
+                        model,
+                        stage_a_part_path,
+                        metadata={
+                            "stage": STAGE_A_PART_STAGE,
+                            "layer_indices": list(args.fq_stage_a_layers),
+                            "num_layers": layout_info["num_layers"],
+                            "amp_dtype": str(torch_dtype),
+                            "signature": stage_a_part_signature(args),
+                        },
+                    )
+                    logger.info(
+                        "Stage A part for layers %s saved to %s; skipping Stage B, "
+                        "ADC conversion, LoRA and evaluation",
+                        args.fq_stage_a_layers,
+                        stage_a_part_path,
                     )
                     if use_wandb:
                         wandb.finish()
@@ -3442,6 +3574,7 @@ def main():
                     ),
                     progress_stage="stage_b",
                     resume_after_layer=stage_b_resume_after_layer,
+                    microbatch_size=args.fq_microbatch_size,
                 )
 
             if args.fq_save_transforms:
@@ -4423,6 +4556,7 @@ def main():
                 "fq_epochs":             args.fq_epochs,
                 "fq_nsamples":           args.fq_nsamples,
                 "fq_cali_bsz":           args.fq_cali_bsz,
+                "fq_microbatch_size":    args.fq_microbatch_size,
                 "fq_diag_attn":          args.fq_diag_attn,
                 "fq_diag_mlp":           args.fq_diag_mlp,
                 "fq_lambda_center":      getattr(args, "fq_lambda_center", 0.0),
