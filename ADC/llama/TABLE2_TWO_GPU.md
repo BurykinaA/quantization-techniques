@@ -27,10 +27,17 @@ the end; this is the gradient of the single-pass path up to rounding
 (`_backward_in_microbatches`, tested against it). Steps, learning-rate
 schedule and data order are those of batch 16.
 
-The other differences from the 1B runs: the Stage 3 microbatch is 1 × 4
-instead of 2 × 2 (same effective batch 4), and the Stages 1–2 downstream
-tasks are evaluated by a second process on the saved transforms while the
-first one trains Stage 3.
+**Stage 3 with gradient checkpointing.** The residual is trained through
+the whole converter-on model, and for Llama-3.2-3B the graph of one
+512-token sequence does not fit an 80 GiB GPU (out of memory at 77.8 GiB in
+the first forward pass). With `--lora_gradient_checkpointing` every decoder
+block is recomputed during the backward pass instead of being kept, so only
+one block's graph is alive. The gradients are the same (the trained adapters
+are compared with the plain path in a test), a step costs one more forward
+pass, and the microbatch stays 2 × 2 as in the 1B runs.
+
+The Stages 1–2 downstream tasks are evaluated by a second process on the
+saved transforms while the first one trains Stage 3.
 
 ## Phases
 
@@ -74,14 +81,12 @@ GPU memory and the projected Stage 3 time. `PROBE=flatquant` and
 end of its log.
 
 Stage 3 backpropagates through the whole model and is the tightest step for
-memory. `LORA_GRADIENT_CHECKPOINTING=1` makes it recompute each decoder
-block during the backward pass instead of keeping the graph of every block:
-the gradients are the same (covered by a test), peak memory drops to the
-graph of one block, and a step costs one more forward pass. Probe it with
-`PROBE=stage3 LORA_GRADIENT_CHECKPOINTING=1` and pass the same knob to the
-full run. Moving the teacher to the CPU (`LORA_TEACHER_DEVICE=cpu`) frees
-only the teacher's weights, and a 3B teacher on the CPU is expected to make
-Stage 3 take more than a day.
+memory. `LORA_GRADIENT_CHECKPOINTING` (on by default for Llama-3.2-3B, off
+for the 1B models) decides whether it keeps the graph of every block or
+recomputes one block at a time; `PROBE=stage3` with the knob set to 0 or 1
+measures either. Moving the teacher to the CPU (`LORA_TEACHER_DEVICE=cpu`)
+frees only the teacher's weights, and a 3B teacher on the CPU is expected to
+make Stage 3 take more than a day.
 `PROBE=flatquant FQ_MICROBATCH_SIZE=16` measures the batch in one pass.
 
 Then the smoke run (every phase on tiny data, both GPUs) and the full run,
@@ -100,11 +105,12 @@ Knobs: `MODEL` (`llama32_3b`; also `llama32_1b`, `smollm2_17b`,
 `tinyllama_11b`), `SEED` (42), `GPUS` (`"0 1"`: GPU A and GPU B),
 `STAGE_A_SPLIT` (half of the layers), `FQ_MICROBATCH_SIZE` (8 for
 Llama-3.2-3B, the full batch for the 1B models; empty = full batch),
-`LORA_MICROBATCH_SIZE` × `LORA_GRADIENT_ACCUMULATION_STEPS` (1 × 4 for
-Llama-3.2-3B, 2 × 2 otherwise; the product must be 4), `ADC_MIDPOINT` (1),
+`LORA_MICROBATCH_SIZE` × `LORA_GRADIENT_ACCUMULATION_STEPS` (2 × 2; the
+product must be 4), `ADC_MIDPOINT` (1),
 `DATA_SEED` (1), `TORCH_DTYPE` (bfloat16), `LORA_DTYPE` (float32), `LM_EVAL`
 (1), `LM_EVAL_BATCH_SIZE` (16), `LORA_TEACHER_DEVICE` (cuda),
-`LORA_GRADIENT_CHECKPOINTING` (0), `BF16_EVAL` (1),
+`LORA_GRADIENT_CHECKPOINTING` (1 for Llama-3.2-3B, 0 for the 1B models),
+`BF16_EVAL` (1),
 `PRE_LORA_PPL_THRESHOLD` (500, empty disables the guard),
 `MAX_ATTEMPTS` (2), `SAVE_MODEL` (0), `PROBE_LAYER` (0), `NUM_LAYERS`,
 `PYTHON_BIN`, `TABLE2_ROOT`.
@@ -180,23 +186,26 @@ python3 ADC/llama/summarize_table2_two_gpu.py \
 Llama-3.2-3B, measured by `PROBE=1` on 2026-11-30 (80 GiB GPUs, FlatQuant
 batch 16 in microbatches of 8): 1.35 s per optimizer step and a peak of
 47.9 GiB in Stage A. A layer takes 1920 Stage A steps and 640 Stage B steps
-of two passes each, which projects to the FlatQuant rows below. The other
-rows are estimates scaled from the 1B runs; Stage 3 has not been measured
-yet.
+of two passes each, which projects to the FlatQuant rows below. Stage 3 with
+gradient checkpointing, measured at LoRA microbatch 1 × 4 with the teacher
+on the same GPU: 32.9 s per optimizer step, 2.9 h for the 320 steps, peak
+20.6 GiB. The default 2 × 2 has not been measured; it forwards two sequences
+per pass, so it should take no longer and need a few GiB more. The
+evaluation rows are estimates scaled from the 1B runs.
 
 | Phase | Two GPUs | One GPU |
 | :-- | --: | --: |
 | Stage A (measured rate) | 10.1 h | 20.2 h |
 | Stage B (measured rate) | 13.4 h | 13.4 h |
-| ADC calibration, perplexity, Stage 3 | 2–3 h | 2–3 h |
+| ADC calibration and perplexity | about 1 h | about 1 h |
+| Stage 3 (measured rate at 1 × 4) | up to 2.9 h | up to 2.9 h |
 | Downstream, two passes | 3–4 h | 6–8 h |
-| Total | about 29–31 h | about 42–45 h |
+| Total | about 31 h | about 45 h |
 
 GPU memory, of 80 GiB: Stage A 47.9 GiB (measured), Stage B about 54 GiB
 (Stage A plus the propagated inputs). A full batch of 16 in one pass would
-not fit either stage. Stage 3 at LoRA microbatch 1 keeps the graph of all 28
-blocks for one sequence, estimated at 68–77 GiB with the teacher on the same
-GPU; with `LORA_GRADIENT_CHECKPOINTING=1` it keeps one block's graph.
+not fit either stage. Stage 3 without checkpointing ran out of memory in the
+first forward pass of one sequence, with 77.8 GiB allocated.
 
 ## Code changes
 

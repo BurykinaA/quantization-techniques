@@ -62,8 +62,9 @@ LM_EVAL_BATCH_SIZE="${LM_EVAL_BATCH_SIZE:-16}"
 LORA_TEACHER_DEVICE="${LORA_TEACHER_DEVICE:-cuda}"
 # 1: Stage 3 recomputes each decoder block during the backward pass instead
 # of keeping the graph of the whole model: same gradients, far less memory,
-# one more forward pass. For models whose Stage 3 does not fit otherwise.
-LORA_GRADIENT_CHECKPOINTING="${LORA_GRADIENT_CHECKPOINTING:-0}"
+# one more forward pass. Default per model: 1 for Llama-3.2-3B, whose Stage 3
+# does not fit an 80 GB GPU otherwise, 0 for the 1B models.
+LORA_GRADIENT_CHECKPOINTING="${LORA_GRADIENT_CHECKPOINTING-}"
 # 1: also evaluate the BF16 model (the table's reference row).
 BF16_EVAL="${BF16_EVAL:-1}"
 PRE_LORA_PPL_THRESHOLD="${PRE_LORA_PPL_THRESHOLD-500}"
@@ -93,14 +94,19 @@ die() {
 }
 
 # key -> "<model id> <label> <decoder layers> <hidden size>
-#         <FlatQuant microbatch> <LoRA microbatch> <LoRA accumulation>"
-# A FlatQuant microbatch of "-" keeps the full batch in one pass.
+#         <FlatQuant microbatch> <LoRA microbatch> <LoRA accumulation>
+#         <LoRA gradient checkpointing>"
+# A FlatQuant microbatch of "-" keeps the full batch in one pass. Llama-3.2-3B
+# (measured 2026-11-30 on 80 GiB GPUs): FlatQuant at microbatch 8 peaks at
+# 47.9 GiB; Stage 3 without checkpointing runs out of memory in the first
+# forward pass of one sequence, with it one sequence peaks at 20.6 GiB, so
+# the residual keeps the 2 x 2 microbatch of the 1B models.
 model_spec() {
   case "$1" in
-    llama32_3b) echo "meta-llama/Llama-3.2-3B Llama-3.2-3B 28 3072 8 1 4" ;;
-    llama32_1b) echo "meta-llama/Llama-3.2-1B Llama-3.2-1B 16 2048 - 2 2" ;;
-    smollm2_17b) echo "HuggingFaceTB/SmolLM2-1.7B SmolLM2-1.7B 24 2048 - 2 2" ;;
-    tinyllama_11b) echo "TinyLlama/TinyLlama_v1.1 TinyLlama-1.1B 22 2048 - 2 2" ;;
+    llama32_3b) echo "meta-llama/Llama-3.2-3B Llama-3.2-3B 28 3072 8 2 2 1" ;;
+    llama32_1b) echo "meta-llama/Llama-3.2-1B Llama-3.2-1B 16 2048 - 2 2 0" ;;
+    smollm2_17b) echo "HuggingFaceTB/SmolLM2-1.7B SmolLM2-1.7B 24 2048 - 2 2 0" ;;
+    tinyllama_11b) echo "TinyLlama/TinyLlama_v1.1 TinyLlama-1.1B 22 2048 - 2 2 0" ;;
     *) return 1 ;;
   esac
 }
@@ -108,13 +114,13 @@ model_spec() {
 # ---------------------------------------------------------------------------
 # Validation
 
-for flag in SMOKE DRY_RUN SKIP_COMPLETED ADC_MIDPOINT DATA_SEED LM_EVAL BF16_EVAL SAVE_MODEL LORA_GRADIENT_CHECKPOINTING; do
+for flag in SMOKE DRY_RUN SKIP_COMPLETED ADC_MIDPOINT DATA_SEED LM_EVAL BF16_EVAL SAVE_MODEL; do
   [[ "${!flag}" =~ ^[01]$ ]] || die "${flag} must be 0 or 1, got '${!flag}'"
 done
 [[ "${PROBE}" =~ ^(0|1|flatquant|stage3)$ ]] \
   || die "PROBE must be 0, 1, flatquant or stage3, got '${PROBE}'"
 spec="$(model_spec "${MODEL}")" || die "unknown MODEL '${MODEL}' (llama32_3b, llama32_1b, smollm2_17b, tinyllama_11b)"
-read -r MODEL_ID MODEL_LABEL spec_layers HIDDEN_SIZE spec_fq_micro spec_lora_micro spec_lora_accum <<< "${spec}"
+read -r MODEL_ID MODEL_LABEL spec_layers HIDDEN_SIZE spec_fq_micro spec_lora_micro spec_lora_accum spec_lora_checkpointing <<< "${spec}"
 NUM_LAYERS="${NUM_LAYERS:-${spec_layers}}"
 [[ "${spec_fq_micro}" == "-" ]] && spec_fq_micro=""
 # Physical FlatQuant microbatch; empty processes the batch of 16 in one pass.
@@ -122,6 +128,9 @@ FQ_MICROBATCH_SIZE="${FQ_MICROBATCH_SIZE-${spec_fq_micro}}"
 # Physical LoRA microbatch x accumulation, product 4 as in every Table 2 run.
 LORA_MICROBATCH_SIZE="${LORA_MICROBATCH_SIZE:-${spec_lora_micro}}"
 LORA_GRADIENT_ACCUMULATION_STEPS="${LORA_GRADIENT_ACCUMULATION_STEPS:-${spec_lora_accum}}"
+LORA_GRADIENT_CHECKPOINTING="${LORA_GRADIENT_CHECKPOINTING:-${spec_lora_checkpointing}}"
+[[ "${LORA_GRADIENT_CHECKPOINTING}" =~ ^[01]$ ]] \
+  || die "LORA_GRADIENT_CHECKPOINTING must be 0 or 1, got '${LORA_GRADIENT_CHECKPOINTING}'"
 # First decoder layer of Stage A part 1 (GPU B); part 0 trains the layers before it.
 STAGE_A_SPLIT="${STAGE_A_SPLIT:-$(( NUM_LAYERS / 2 ))}"
 
@@ -844,7 +853,7 @@ PY
     echo "PROBE Stage 3 nvidia-smi (sampled every 5 s, may miss the peak): ${peak%%,*} MiB of${peak##*,} MiB"
   fi
   if (( status != 0 )); then
-    echo "PROBE Stage 3 FAILED; the end of its log is printed above. For an out-of-memory error rerun with LORA_GRADIENT_CHECKPOINTING=1"
+    echo "PROBE Stage 3 FAILED; the end of its log is printed above. For an out-of-memory error use LORA_GRADIENT_CHECKPOINTING=1 or a smaller LORA_MICROBATCH_SIZE"
   fi
   return "${status}"
 }
