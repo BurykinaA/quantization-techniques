@@ -23,9 +23,17 @@ One run (model, seed) is the Table 2 protocol of `run_multi_arch_transfer.sh`
   tasks again.
 
 What a seed changes: `--seed` sets the random orthogonal initialization of
-the Kronecker transforms and the adapter initialization; `--lora_data_seed`
-(`DATA_SEED=1`, default) permutes the residual's calibration pool, as in the
-Stage 3 seed runs (`STAGE3_SEEDS.md`). The FlatQuant calibration data is the
+the Kronecker transforms; `--lora_data_seed` (`DATA_SEED=1`, default)
+permutes the residual's calibration pool, as in the Stage 3 seed runs
+(`STAGE3_SEEDS.md`). The adapter initialization does not follow the seed in
+this run. The adapters are drawn from the global generator, and the
+downstream pass before Stage 3 resets it: lm-evaluation-harness 0.4.11 seeds
+torch with 1234 on every `simple_evaluate` call. Every uninterrupted seed
+therefore starts from the same adapters, and the ± of the Stages 1–3 row
+covers the transforms and the residual's data but not the adapter
+initialization. `LORA_INIT_SEED=1` (`--lora_init_seed`) reseeds the
+generator right before the adapters are created; it is off by default, the
+way the run of 2026-11-01 was made. The FlatQuant calibration data is the
 first 1024 sequences in corpus order for every seed. The BF16 and "FlatQuant,
 no ADC" rows are not rerun; the LaTeX output copies them from Table 2. The
 "ADC, no calib." row is not part of the run.
@@ -66,7 +74,8 @@ GPU1_JOBS="llama32_1b:42 tinyllama_11b:42 llama32_1b:43 tinyllama_11b:43 llama32
 ```
 
 Other knobs: `SEEDS`, `GPU0_MODELS` / `GPU1_MODELS`, `GPU0_SEEDS` /
-`GPU1_SEEDS`, `ADC_MIDPOINT` (1), `DATA_SEED` (1), `TORCH_DTYPE` (bfloat16),
+`GPU1_SEEDS`, `ADC_MIDPOINT` (1), `DATA_SEED` (1), `LORA_INIT_SEED` (0),
+`TORCH_DTYPE` (bfloat16),
 `LORA_DTYPE` (float32), `LM_EVAL` (1), `LM_EVAL_BATCH_SIZE` (16),
 `LORA_TEACHER_DEVICE` (cuda), `LORA_MICROBATCH_SIZE` ×
 `LORA_GRADIENT_ACCUMULATION_STEPS` (2 × 2), `PRE_LORA_PPL_THRESHOLD` (500,
@@ -142,6 +151,13 @@ pass about 2 hours at batch 16 (two passes per run), Stage 3 about 20
 minutes: roughly 10–16 hours per run. With the default lanes the first seed
 of every model is done after about a day and all three seeds after about
 2.5 days; GPU 0 (SmolLM2 only) finishes before GPU 1.
+
+## Floor reading, every row
+
+`run_table2_floor_seeds.sh` reruns the paper's Table 2 itself with seeds:
+this script with `ADC_MIDPOINT=0` for the two ADC-Quant rows, in the dtype
+of the paper's rows, plus converter-free FlatQuant per seed for the
+"FlatQuant, no ADC" and "ADC, no calib." rows. See `TABLE2_FLOOR_SEEDS.md`.
 
 ## Larger models
 

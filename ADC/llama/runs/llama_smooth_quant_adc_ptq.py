@@ -724,6 +724,19 @@ def build_lora_dataloader(dataset, batch_size: int, collate_fn, data_seed: "int 
                       collate_fn=collate_fn)
 
 
+def seed_adapter_initialization(seed: int) -> None:
+    """Reseed the generators right before the Stage 3 adapters are created.
+
+    The adapters draw their initialization from the global generator. A
+    downstream pass before Stage 3 leaves that generator at the fixed seed of
+    lm-evaluation-harness (simple_evaluate reseeds torch on every call), and
+    a resumed run skips that pass, so without this call the initialization
+    depends on what ran before Stage 3 and not on --seed. The residual's data
+    order has its own generator and is not affected.
+    """
+    set_seed(int(seed))
+
+
 # =========================================================================
 # Diagnostics (identical to llama_adc_ptq.py)
 # =========================================================================
@@ -2451,6 +2464,12 @@ def main():
                         help="Permute the residual's calibration pool with this seed, so the "
                              "training sequences and their order change with it; default: the "
                              "first batches of the pool in corpus order, as in Table 2")
+    parser.add_argument("--lora_init_seed", type=int, default=None,
+                        help="Reseed the generators with this value right before the adapters "
+                             "are created, so their initialization depends on it alone; "
+                             "default: the adapters follow the global generator, which a "
+                             "downstream pass before Stage 3 resets to the fixed seed of "
+                             "lm-evaluation-harness")
     parser.add_argument("--eval_pre_lora", action="store_true",
                         help="Run WITH-ADC perplexity eval before applying LoRA "
                              "(measures perplexity before vs after LoRA in one run)")
@@ -2702,6 +2721,8 @@ def main():
         parser.error("--save_lora_weights and --lora_reload_path require --lora_rank > 0")
     if args.lora_gradient_checkpointing and args.lora_rank <= 0:
         parser.error("--lora_gradient_checkpointing requires --lora_rank > 0")
+    if args.lora_init_seed is not None and args.lora_rank <= 0:
+        parser.error("--lora_init_seed requires --lora_rank > 0")
     if args.fq_bypass_adc_floor and args.preprocess_method != "flat_quant":
         parser.error("--fq_bypass_adc_floor requires --preprocess_method flat_quant")
     if args.lora_dtype != "float32" and args.lora_mode != "residual":
@@ -3974,6 +3995,12 @@ def main():
         )
         _lora_layer_indices = (set(args.lora_layer_indices)
                                if args.lora_layer_indices else None)
+        if args.lora_init_seed is not None:
+            seed_adapter_initialization(args.lora_init_seed)
+            logger.info(
+                "[LoRA] Adapter initialization reseeded with --lora_init_seed %d",
+                args.lora_init_seed,
+            )
         model = apply_adc_lora(
             model,
             target_modules=args.lora_target_modules,
@@ -4035,6 +4062,7 @@ def main():
                 "lora_dtype":          args.lora_dtype,
                 "seed":                args.seed,
                 "lora_data_seed":      args.lora_data_seed,
+                "lora_init_seed":      args.lora_init_seed,
             })
             logger.info(f"[LoRA] Saved {_n_lora_tensors} adapter tensors to {_lora_path}")
         if use_wandb:
@@ -4604,6 +4632,7 @@ def main():
                 "no_pre_lora_lm_eval":    args.no_pre_lora_lm_eval,
                 "lora_teacher_device":    args.lora_teacher_device,
                 "lora_data_seed":         args.lora_data_seed,
+                "lora_init_seed":         args.lora_init_seed,
                 "lora_gradient_checkpointing": args.lora_gradient_checkpointing,
             },
             "results": _record_results,

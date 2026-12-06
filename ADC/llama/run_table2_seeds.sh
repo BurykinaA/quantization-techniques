@@ -11,9 +11,11 @@
 # floor reading.
 #
 # The seed sets the random orthogonal initialization of the Kronecker
-# transforms and of the adapters (--seed) and, with DATA_SEED=1, the
-# residual's 256 calibration sequences (--lora_data_seed). The FlatQuant
-# calibration data is the same for every seed.
+# transforms (--seed) and, with DATA_SEED=1, the residual's 256 calibration
+# sequences (--lora_data_seed). The adapter initialization follows the seed
+# only with LORA_INIT_SEED=1 (--lora_init_seed): the downstream pass before
+# Stage 3 resets the generator to the fixed seed of lm-evaluation-harness.
+# The FlatQuant calibration data is the same for every seed.
 #
 # Checkpoints per run, under checkpoints/<run>/: the Stage A transforms
 # (flat_quant_transforms_stage_a.pt), the final Stage 1-2 transforms
@@ -54,6 +56,13 @@ ADC_MIDPOINT="${ADC_MIDPOINT:-1}"
 # 1: --lora_data_seed <seed> permutes the residual's calibration pool, so the
 # 256 training sequences change with the seed. 0: the Table 2 data every time.
 DATA_SEED="${DATA_SEED:-1}"
+# 1: --lora_init_seed <seed> reseeds the generators right before the adapters
+# are created, so their initialization follows the seed and does not depend
+# on whether the run was resumed. 0 (default, the way the midpoint seeds run
+# was made): the adapters follow the global generator, which the downstream
+# pass before Stage 3 leaves at the fixed seed of lm-evaluation-harness, so
+# every uninterrupted seed starts from the same adapters.
+LORA_INIT_SEED="${LORA_INIT_SEED:-0}"
 # One dtype for every model (the transfer protocol). Table 2's Llama rows were
 # float16; the Table 2 SmolLM2 and TinyLlama rows bfloat16.
 TORCH_DTYPE="${TORCH_DTYPE:-bfloat16}"
@@ -107,7 +116,7 @@ model_id_for() {
 # ---------------------------------------------------------------------------
 # Validation
 
-for flag in SMOKE DRY_RUN SKIP_COMPLETED ADC_MIDPOINT DATA_SEED LM_EVAL SAVE_MODEL NO_ADC_EVAL; do
+for flag in SMOKE DRY_RUN SKIP_COMPLETED ADC_MIDPOINT DATA_SEED LORA_INIT_SEED LM_EVAL SAVE_MODEL NO_ADC_EVAL; do
   [[ "${!flag}" =~ ^[01]$ ]] || die "${flag} must be 0 or 1, got '${!flag}'"
 done
 [[ "${MAX_ATTEMPTS}" =~ ^[1-9][0-9]*$ ]] \
@@ -491,6 +500,9 @@ run_protocol() {
   if [[ "${DATA_SEED}" == "1" ]]; then
     seed_args+=(--lora_data_seed "${seed}")
   fi
+  if [[ "${LORA_INIT_SEED}" == "1" ]]; then
+    seed_args+=(--lora_init_seed "${seed}")
+  fi
   local -a convention_args=()
   if [[ "${ADC_MIDPOINT}" == "1" ]]; then
     convention_args=(--adc_midpoint)
@@ -634,7 +646,7 @@ if [[ "${DRY_RUN}" != "1" ]]; then
   mkdir -p "${RESULTS_DIR}" "${LOG_ROOT}"
 fi
 
-log "CONVENTION=${CONVENTION} SEEDS=${SEEDS} DATA_SEED=${DATA_SEED} SMOKE=${SMOKE} DRY_RUN=${DRY_RUN} SKIP_COMPLETED=${SKIP_COMPLETED} MAX_ATTEMPTS=${MAX_ATTEMPTS} PRE_LORA_PPL_THRESHOLD=${PRE_LORA_PPL_THRESHOLD:-off} SAVE_MODEL=${SAVE_MODEL} NO_ADC_EVAL=${NO_ADC_EVAL}"
+log "CONVENTION=${CONVENTION} SEEDS=${SEEDS} DATA_SEED=${DATA_SEED} LORA_INIT_SEED=${LORA_INIT_SEED} SMOKE=${SMOKE} DRY_RUN=${DRY_RUN} SKIP_COMPLETED=${SKIP_COMPLETED} MAX_ATTEMPTS=${MAX_ATTEMPTS} PRE_LORA_PPL_THRESHOLD=${PRE_LORA_PPL_THRESHOLD:-off} SAVE_MODEL=${SAVE_MODEL} NO_ADC_EVAL=${NO_ADC_EVAL}"
 log "GPU 0 jobs: $(printf '%s ' ${GPU0_JOB_LIST})"
 log "GPU 1 jobs: $(printf '%s ' ${GPU1_JOB_LIST})"
 log "TORCH_DTYPE=${TORCH_DTYPE} LORA_DTYPE=${LORA_DTYPE}; LoRA microbatch ${lora_micro} x ${lora_accum}; teacher on ${LORA_TEACHER_DEVICE}"
