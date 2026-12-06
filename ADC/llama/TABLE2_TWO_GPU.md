@@ -183,29 +183,34 @@ python3 ADC/llama/summarize_table2_two_gpu.py \
 
 ## Time and memory
 
-Llama-3.2-3B, measured by `PROBE=1` on 2026-11-30 (80 GiB GPUs, FlatQuant
-batch 16 in microbatches of 8): 1.35 s per optimizer step and a peak of
-47.9 GiB in Stage A. A layer takes 1920 Stage A steps and 640 Stage B steps
-of two passes each, which projects to the FlatQuant rows below. Stage 3 with
-gradient checkpointing, measured at LoRA microbatch 1 × 4 with the teacher
-on the same GPU: 32.9 s per optimizer step, 2.9 h for the 320 steps, peak
-20.6 GiB. The default 2 × 2 has not been measured; it forwards two sequences
-per pass, so it should take no longer and need a few GiB more. The
-evaluation rows are estimates scaled from the 1B runs.
+Llama-3.2-3B on two 80 GiB GPUs, FlatQuant batch 16 in microbatches of 8.
+`PROBE=1` measured 1.35 s per optimizer step and a peak of 47.9 GiB in
+Stage A; a layer takes 1920 Stage A steps and 640 Stage B steps of two
+passes each. Stage 3 with gradient checkpointing and the teacher on the same
+GPU, measured by `PROBE=stage3`: 17.4 s per optimizer step at the default
+LoRA microbatch 2 × 2, 1.5 h for the 320 steps, peak 23.5 GiB (at 1 × 4:
+32.9 s per step, 2.9 h, peak 20.6 GiB).
 
-| Phase | Two GPUs | One GPU |
-| :-- | --: | --: |
-| Stage A (measured rate) | 10.1 h | 20.2 h |
-| Stage B (measured rate) | 13.4 h | 13.4 h |
-| ADC calibration and perplexity | about 1 h | about 1 h |
-| Stage 3 (measured rate at 1 × 4) | up to 2.9 h | up to 2.9 h |
-| Downstream, two passes | 3–4 h | 6–8 h |
-| Total | about 31 h | about 45 h |
+The seed 42 run (2026-11-30 to 2026-12-02) took 34.9 h:
 
-GPU memory, of 80 GiB: Stage A 47.9 GiB (measured), Stage B about 54 GiB
-(Stage A plus the propagated inputs). A full batch of 16 in one pass would
-not fit either stage. Stage 3 without checkpointing ran out of memory in the
-first forward pass of one sequence, with 77.8 GiB allocated.
+| Phase | GPU | Wall time |
+| :-- | :-- | --: |
+| Stage A, two parts in parallel | A and B | 10.4 h |
+| BF16 reference | B | 0.3 h |
+| Stage B, up to the saved transforms | A | 14.4 h |
+| ADC calibration, perplexity, Stage 3, Stages 1–3 downstream | A | 10.1 h |
+| Stages 1–2 perplexity and downstream, parallel to the row above | B | 7.8 h |
+| Total | | 34.9 h |
+
+Stage B ran at 2.8–2.9 s per optimizer step, 30 min per layer. One
+converter-on downstream pass of the eight tasks takes about 7 h at
+lm-evaluation-harness batch 16, about twice the estimate scaled from the 1B
+runs. On one GPU the same phases add up to about 53 h.
+
+GPU memory, of 80 GiB, all measured: Stage A 47.9 GiB, Stage B 48.9 GiB,
+Stage 3 with checkpointing 23.5 GiB. A full batch of 16 in one pass would
+not fit either FlatQuant stage. Stage 3 without checkpointing ran out of
+memory in the first forward pass of one sequence, with 77.8 GiB allocated.
 
 ## Code changes
 

@@ -99,8 +99,8 @@ die() {
 # A FlatQuant microbatch of "-" keeps the full batch in one pass. Llama-3.2-3B
 # (measured 2026-11-30 on 80 GiB GPUs): FlatQuant at microbatch 8 peaks at
 # 47.9 GiB; Stage 3 without checkpointing runs out of memory in the first
-# forward pass of one sequence, with it one sequence peaks at 20.6 GiB, so
-# the residual keeps the 2 x 2 microbatch of the 1B models.
+# forward pass of one sequence, with it the 2 x 2 microbatch of the 1B models
+# peaks at 23.5 GiB.
 model_spec() {
   case "$1" in
     llama32_3b) echo "meta-llama/Llama-3.2-3B Llama-3.2-3B 28 3072 8 2 2 1" ;;
@@ -787,6 +787,10 @@ probe_stage3() {
     : > "${memory_path}"
     if command -v nvidia-smi >/dev/null 2>&1; then
       (
+        # The watcher gives up the launcher's run lock (fd 9): its last sleep
+        # outlives the probe by a few seconds and would otherwise make a run
+        # started right after the probe stop with "another run already runs".
+        exec 9>&-
         # $$ is the launcher; the loop ends with it even if it is killed.
         while kill -0 $$ 2>/dev/null; do
           nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits \
